@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="420" viewBox="0 0 960 420" role="img"
+     aria-label="Claude Code asks a question on Telegram, the user taps an answer, and Claude notifies when done">
+  <defs>
+    <linearGradient id="avatar" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6ec6ff"/><stop offset="1" stop-color="#2a8bd8"/>
+    </linearGradient>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#4a90d9"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#3fa35a"/>
+    </marker>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="1" stdDeviation="1" flood-color="#000" flood-opacity="0.15"/>
+    </filter>
+  </defs>
+  <style>
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace; font-size: 13px; }
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+  </style>
+
+  <!-- card -->
+  <rect x="0" y="0" width="960" height="420" rx="16" fill="#f6f8fa"/>
+
+  <!-- ===== terminal ===== -->
+  <rect x="24" y="24" width="440" height="372" rx="12" fill="#1e1e2e"/>
+  <path d="M24,36 a12,12 0 0 1 12,-12 h416 a12,12 0 0 1 12,12 v20 h-440 z" fill="#2a2a3c"/>
+  <circle cx="44" cy="40" r="6" fill="#ff5f57"/><circle cx="64" cy="40" r="6" fill="#febc2e"/><circle cx="84" cy="40" r="6" fill="#28c840"/>
+  <text x="244" y="45" text-anchor="middle" class="sans" font-size="12" fill="#9399b2">claude · parser-service</text>
+
+  <g class="mono">
+    <text x="44" y="88" fill="#cba6f7">&gt;</text>
+    <text x="60" y="88" fill="#ffffff">Refactor the parser and run the tests.</text>
+    <text x="60" y="108" fill="#ffffff">Notify me on Telegram when done, ask</text>
+    <text x="60" y="128" fill="#ffffff">me there if you're blocked.</text>
+
+    <text x="44" y="170" fill="#a6e3a1">●</text><text x="60" y="170" fill="#cdd6f4">Refactored parser (6 files)</text>
+    <text x="44" y="196" fill="#f9e2af">●</text><text x="60" y="196" fill="#cdd6f4">Tests: 12 failing in legacy/</text>
+    <text x="44" y="222" fill="#89b4fa">●</text><text x="60" y="222" fill="#cdd6f4">telegram · ask</text>
+    <text x="60" y="242" fill="#9399b2">└ The user answered: <tspan fill="#ffffff">Fix them</tspan></text>
+    <text x="44" y="268" fill="#a6e3a1">●</text><text x="60" y="268" fill="#cdd6f4">Fixed legacy tests: 214/214 pass</text>
+    <text x="44" y="294" fill="#89b4fa">●</text><text x="60" y="294" fill="#cdd6f4">telegram · notify</text>
+    <text x="60" y="314" fill="#9399b2">└ Notification sent.</text>
+    <text x="44" y="356" fill="#6c7086">you were away from the keyboard the whole time</text>
+  </g>
+
+  <!-- ===== telegram ===== -->
+  <clipPath id="tgclip"><rect x="496" y="24" width="440" height="372" rx="12"/></clipPath>
+  <g clip-path="url(#tgclip)">
+    <rect x="496" y="24" width="440" height="372" fill="#d7e3ec"/>
+    <rect x="496" y="24" width="440" height="56" fill="#ffffff"/>
+    <line x1="496" y1="80" x2="936" y2="80" stroke="#d0d7de"/>
+  </g>
+  <circle cx="530" cy="52" r="18" fill="url(#avatar)"/>
+  <text x="530" y="58" text-anchor="middle" class="sans" font-size="17" font-weight="600" fill="#fff">A</text>
+  <text x="558" y="48" class="sans" font-size="15" font-weight="600" fill="#1f2328">Agent Pager</text>
+  <text x="558" y="66" class="sans" font-size="12.5" fill="#7a8a99">bot</text>
+
+  <!-- question bubble -->
+  <g filter="url(#shadow)"><rect x="512" y="96" width="380" height="104" rx="14" fill="#ffffff"/></g>
+  <g class="sans">
+    <text x="528" y="120" font-size="14" font-weight="600" fill="#1f2328">❓ parser-service</text>
+    <text x="528" y="144" font-size="14" fill="#1f2328">Tests in legacy/ fail on Python 3.12.</text>
+    <text x="528" y="164" font-size="14" fill="#1f2328">Which way?</text>
+    <text x="528" y="186" font-size="12.5" fill="#7a8a99">Tap an option, or reply to this message with text.</text>
+    <text x="880" y="192" font-size="11" text-anchor="end" fill="#a0acb8">14:02</text>
+  </g>
+
+  <!-- inline buttons -->
+  <g class="sans" font-size="13" text-anchor="middle">
+    <rect x="512" y="206" width="122" height="34" rx="10" fill="#6f8ba0" fill-opacity="0.55"/>
+    <text x="573" y="228" fill="#ffffff">Skip legacy tests</text>
+    <rect x="641" y="206" width="122" height="34" rx="10" fill="#2f7fd1"/>
+    <text x="702" y="228" fill="#ffffff" font-weight="600">Fix them</text>
+    <rect x="770" y="206" width="122" height="34" rx="10" fill="#6f8ba0" fill-opacity="0.55"/>
+    <text x="831" y="228" fill="#ffffff">Stop</text>
+  </g>
+  <circle cx="748" cy="229" r="7" fill="#ffffff" fill-opacity="0.35" stroke="#ffffff" stroke-width="2"/>
+  <text x="702" y="259" text-anchor="middle" class="sans" font-size="12" font-style="italic" fill="#3d6583">↑ you tap “Fix them”</text>
+
+  <!-- done bubble -->
+  <g filter="url(#shadow)"><rect x="512" y="272" width="380" height="84" rx="14" fill="#ffffff"/></g>
+  <g class="sans">
+    <text x="528" y="296" font-size="14" font-weight="600" fill="#1f2328">🔔 parser-service</text>
+    <text x="528" y="320" font-size="14" fill="#1f2328">Done: parser refactored, 214/214 tests pass.</text>
+    <text x="528" y="340" font-size="14" fill="#1f2328">Nothing needs your attention.</text>
+    <text x="880" y="348" font-size="11" text-anchor="end" fill="#a0acb8">14:09</text>
+  </g>
+
+  <!-- arrows between panels -->
+  <path d="M452,218 C480,218 482,150 506,148" fill="none" stroke="#4a90d9" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrowBlue)"/>
+  <path d="M506,232 C484,232 476,238 452,238" fill="none" stroke="#3fa35a" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrowGreen)"/>
+  <path d="M452,290 C480,290 484,312 506,312" fill="none" stroke="#4a90d9" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrowBlue)"/>
+</svg>

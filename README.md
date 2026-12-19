@@ -20,6 +20,11 @@ Telegram ───────────────────────�
   Done: parser refactored, 214/214 tests pass. Nothing needs your attention.
 ```
 
+<p align="center">
+  <img src="docs/demo.svg" width="900"
+       alt="Claude Code asks a question on Telegram, you tap an answer, and it notifies you when done">
+</p>
+
 ---
 
 ## Why llm-notify?
