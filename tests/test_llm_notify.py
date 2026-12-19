@@ -1,0 +1,224 @@
+"""End-to-end tests against a fake Telegram API. Run: python3 -m unittest discover -s tests -v"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ENTRY = ROOT / "llm-notify"
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from fake_telegram import ME, TOKEN, FakeTelegram  # noqa: E402
+
+from llm_notify import client, config  # noqa: E402
+from llm_notify.redact import redact  # noqa: E402
+
+fake = None
+tmp = None
+
+
+def setUpModule():
+    global fake, tmp
+    tmp = tempfile.mkdtemp(prefix="llmn-")
+    os.environ["LLM_NOTIFY_CONFIG"] = f"{tmp}/config.json"
+    os.environ["XDG_RUNTIME_DIR"] = tmp
+    os.environ["LLM_NOTIFY_IDLE_EXIT"] = "5"
+    os.environ["LLM_NOTIFY_LABEL"] = "tests"
+    fake = FakeTelegram()
+    config.save({"bot_token": TOKEN, "chat_id": ME, "user_id": ME, "api_base": fake.base})
+
+
+def tearDownModule():
+    pid_file = Path(tmp) / "llm-notify" / "broker.pid"
+    if pid_file.exists():
+        try:
+            os.kill(int(pid_file.read_text()), signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    fake.server.shutdown()
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def ask_in_thread(*args, **kw):
+    box = {}
+
+    def run():
+        try:
+            box["answer"] = client.ask(*args, **kw)
+        except Exception as e:
+            box["error"] = e
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t, box
+
+
+def is_question(text):
+    return lambda m: m["text"].startswith("❓") and text in m["text"]
+
+
+class RedactTest(unittest.TestCase):
+    def test_secrets_removed(self):
+        # Fake secrets, assembled at runtime so secret scanners (e.g. GitHub push
+        # protection) don't flag this file. None of them are real credentials.
+        pk = "PRIVATE " + "KEY-----"
+        cases = [
+            "password=hunter2", "api_key: 'abc def'", "AKIA" + "ABCDEFGHIJKLMNOP", "ghp_" + "a" * 36,
+            "sk-" + "ant-api03-" + "abcdefghijklmnopqrstu", "Authorization: Bearer abc.def.ghijklmnop",
+            "https://bob:s3cret@db.example.com/x", f"-----BEGIN RSA {pk}\nMIIE\n-----END RSA {pk}",
+            ".".join(["eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0", "dozjgNryP4J3jVmNHl0w5N" + "_XgL0n3I9PlFUP0THsR8U"]),
+            "key " + "Zx9KqLmN3pQr" + "StUvWxYz0123" + "456789AbCdEfGhIj",
+        ]
+        for c in cases:
+            with self.subTest(c=c):
+                out = redact(c)
+                self.assertIn("[REDACTED", out)
+        self.assertNotIn("hunter2", redact("password=hunter2"))
+        self.assertNotIn("s3cret", redact("https://bob:s3cret@db.example.com/x"))
+
+    def test_normal_text_kept(self):
+        text = "Done: 3 tests fixed in commit 4f2a9c1e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a39, token rotation still TODO"
+        self.assertEqual(redact(text), text)
+
+    def test_truncated(self):
+        self.assertLessEqual(len(redact("x " * 5000)), 1500)
+
+
+class NotifyTest(unittest.TestCase):
+    def test_notify_sends_redacted(self):
+        n = len(fake.sent)
+        client.notify("Build done. token=abc123", "proj")
+        msg = fake.wait_for("sent", lambda m: "Build done" in m["text"], after=n)
+        self.assertEqual(msg["chat_id"], ME)
+        self.assertTrue(msg["text"].startswith("🔔 proj"))
+        self.assertNotIn("abc123", msg["text"])
+
+
+class AskTest(unittest.TestCase):
+    def test_plain_message_answers_single_question(self):
+        t, box = ask_in_thread("Deploy to staging?", None, 1)
+        fake.wait_for("sent", is_question("Deploy to staging?"))
+        fake.user_message("go ahead")
+        t.join(10)
+        self.assertEqual(box.get("answer"), "go ahead")
+        fake.wait_for("edits", lambda e: "✅ Answered: go ahead" in e["text"])
+
+    def test_button_answers(self):
+        t, box = ask_in_thread("Pick one", ["Option A", "Option B"], 1)
+        q = fake.wait_for("sent", is_question("Pick one"))
+        data = q["reply_markup"]["inline_keyboard"][1][0]["callback_data"]
+        fake.press(data)
+        t.join(10)
+        self.assertEqual(box.get("answer"), "Option B")
+
+    def test_stranger_ignored(self):
+        n = len(fake.sent)
+        t, box = ask_in_thread("Stranger test?", None, 1)
+        fake.wait_for("sent", is_question("Stranger test?"), after=n)
+        fake.user_message("yes from attacker", user_id=999, chat_id=999)
+        fake.press("whatever:0", user_id=999)
+        time.sleep(2)
+        self.assertTrue(t.is_alive(), "a stranger's message must not answer")
+        self.assertFalse(any(m["chat_id"] == 999 for m in fake.sent), "never reply to strangers")
+        fake.user_message("real answer")
+        t.join(10)
+        self.assertEqual(box.get("answer"), "real answer")
+
+    def test_two_questions_need_reply_to(self):
+        n = len(fake.sent)
+        t1, b1 = ask_in_thread("First question", None, 1)
+        t2, b2 = ask_in_thread("Second question", None, 1)
+        fake.wait_for("sent", is_question("First question"), after=n)
+        q2 = fake.wait_for("sent", is_question("Second question"), after=n)
+        m = len(fake.sent)
+        fake.user_message("ambiguous")
+        fake.wait_for("sent", lambda s: "2 questions are open" in s["text"], after=m)
+        fake.user_message("answer two", reply_to=q2["message_id"])
+        t2.join(10)
+        self.assertEqual(b2.get("answer"), "answer two")
+        self.assertTrue(t1.is_alive())
+        fake.user_message("answer one")  # only one open now
+        t1.join(10)
+        self.assertEqual(b1.get("answer"), "answer one")
+
+    def test_reply_to_non_question_does_not_answer(self):
+        client.notify("a notification")
+        note = fake.wait_for("sent", lambda s: "a notification" in s["text"])
+        n = len(fake.sent)
+        t, box = ask_in_thread("Still open?", None, 1)
+        fake.wait_for("sent", is_question("Still open?"), after=n)
+        m = len(fake.sent)
+        fake.user_message("oops", reply_to=note["message_id"])
+        fake.wait_for("sent", lambda s: "not an open question" in s["text"], after=m)
+        self.assertTrue(t.is_alive())
+        fake.user_message("yes")
+        t.join(10)
+        self.assertEqual(box.get("answer"), "yes")
+
+    def test_timeout(self):
+        start = time.monotonic()
+        with self.assertRaises(client.Timeout):
+            client.ask("Nobody answers this", None, 0.2)  # 12 s
+        self.assertGreater(time.monotonic() - start, 10)
+        fake.wait_for("edits", lambda e: "Nobody answers this" in e["text"] and "No answer in time" in e["text"])
+
+    def test_killed_agent_closes_question(self):
+        n = len(fake.sent)
+        proc = subprocess.Popen([sys.executable, str(ENTRY), "ask", "Killed agent question"])
+        fake.wait_for("sent", is_question("Killed agent question"), after=n)
+        proc.kill()
+        proc.wait()
+        fake.wait_for("edits", lambda e: "Killed agent question" in e["text"] and "stopped waiting" in e["text"])
+
+
+class McpTest(unittest.TestCase):
+    def test_protocol_and_tools(self):
+        proc = subprocess.Popen([sys.executable, str(ENTRY), "mcp"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True, bufsize=1)
+
+        def rpc(obj):
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+
+        def read():
+            return json.loads(proc.stdout.readline())
+
+        try:
+            rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                 "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t"}}})
+            self.assertEqual(read()["result"]["serverInfo"]["name"], "llm-notify")
+            rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            self.assertEqual({t["name"] for t in read()["result"]["tools"]}, {"notify", "ask"})
+
+            rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": {"name": "notify", "arguments": {"message": "via mcp"}}})
+            r = read()
+            self.assertEqual(r["id"], 3)
+            self.assertFalse(r["result"]["isError"])
+
+            n = len(fake.sent)
+            rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                 "params": {"name": "ask", "arguments": {"question": "MCP question", "options": ["Yes", "No"]}}})
+            fake.wait_for("sent", is_question("MCP question"), after=n)
+            rpc({"jsonrpc": "2.0", "id": 5, "method": "ping"})  # must be answered while ask blocks
+            self.assertEqual(read(), {"jsonrpc": "2.0", "id": 5, "result": {}})
+            fake.user_message("Yes")
+            r = read()
+            self.assertEqual(r["id"], 4)
+            self.assertEqual(r["result"]["content"][0]["text"], "The user answered: Yes")
+        finally:
+            proc.stdin.close()
+            proc.wait(5)
+
+
+if __name__ == "__main__":
+    unittest.main()

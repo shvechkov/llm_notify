@@ -1,0 +1,109 @@
+"""Used by the MCP server and the CLI: send a notification, or ask through the broker."""
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from . import broker, config
+from .redact import redact
+from .tg import Bot
+
+ENTRY = Path(__file__).resolve().parent.parent / "llm-notify"
+
+
+class Timeout(Exception):
+    pass
+
+
+def default_label() -> str:
+    return os.environ.get("LLM_NOTIFY_LABEL") or Path.cwd().name or "agent"
+
+
+def notify(message: str, title: str | None = None) -> None:
+    cfg = config.load()
+    label = redact(title or default_label(), max_len=60)
+    text = f"🔔 {label}\n\n{redact(message)}"
+    Bot(cfg["bot_token"], cfg["api_base"]).call("sendMessage", chat_id=cfg["chat_id"], text=text)
+
+
+def ask(question: str, options=None, timeout_minutes: float = 30, title: str | None = None) -> str:
+    """Block until the user answers on Telegram. Raises Timeout if nobody answers in time."""
+    timeout = max(10.0, float(timeout_minutes) * 60)
+    resp = _request({
+        "op": "ask", "question": question, "options": list(options or []),
+        "timeout": timeout, "label": title or default_label(),
+    }, wait=timeout + 120)
+    if resp.get("ok"):
+        return resp["answer"]
+    if resp.get("timeout"):
+        raise Timeout(f"no answer within {timeout_minutes:g} minutes")
+    raise RuntimeError(resp.get("error", "unknown broker error"))
+
+
+def status():
+    """Broker status, or None if no broker is running (does not start one)."""
+    try:
+        s = _connect()
+    except OSError:
+        return None
+    with s:
+        s.settimeout(10)
+        s.sendall(b'{"op": "status"}\n')
+        line = broker._read_line(s)
+    return json.loads(line) if line else None
+
+
+def _connect():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(str(broker.socket_path()))
+    except OSError:
+        s.close()
+        raise
+    return s
+
+
+def _spawn_broker():
+    log = open(config.runtime_dir() / "broker.out", "ab")
+    # Own session and no inherited stdio: the MCP server's stdout must stay clean JSON-RPC.
+    subprocess.Popen([sys.executable, str(ENTRY), "broker"], stdin=subprocess.DEVNULL,
+                     stdout=log, stderr=log, start_new_session=True, close_fds=True, cwd="/")
+    log.close()
+
+
+def _connect_or_start(wait=15):
+    try:
+        return _connect()
+    except (FileNotFoundError, ConnectionRefusedError):
+        pass
+    _spawn_broker()
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            return _connect()
+        except (FileNotFoundError, ConnectionRefusedError):
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"llm-notify broker did not start; see {config.runtime_dir() / 'broker.log'}") from None
+            time.sleep(0.2)
+
+
+def _request(req: dict, wait: float) -> dict:
+    config.load()  # fail early with a clear message if not set up
+    for _attempt in range(3):
+        s = _connect_or_start()
+        try:
+            s.settimeout(wait)
+            s.sendall((json.dumps(req) + "\n").encode())
+            line = broker._read_line(s)
+            if line:
+                return json.loads(line)
+        except (ConnectionResetError, BrokenPipeError):
+            pass  # broker was shutting down as we connected; start a new one
+        finally:
+            s.close()
+        time.sleep(0.5)
+    raise RuntimeError(f"could not reach the llm-notify broker; see {config.runtime_dir() / 'broker.log'}")
