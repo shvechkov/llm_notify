@@ -47,6 +47,8 @@ they can **read in one sitting, trust, and forget about**.
     answer a question, but it can't make an agent run commands.
 * **Two-way, not just alerts.** `ask` blocks until you answer, with buttons or free text, so the agent
   keeps working instead of stopping and waiting for you to come back to the terminal.
+* **Check on your sessions from your phone.** `/sessions` lists every open agent session and what it's
+  doing right now, and `/status` gets a summary written by the agent itself. Both are strictly read-only.
 * **Many agents, one bot.** A small on-demand broker sends each reply to the agent that asked, so
   several sessions can wait on you at the same time. It starts by itself and exits when idle.
 * **Not tied to one tool.** It's an MCP server for Claude Code, Cursor, Codex and other MCP clients,
@@ -72,7 +74,9 @@ llm-notify setup
 llm-notify test --ask
 # 4. Give Claude Code the tools (all projects)
 claude mcp add --scope user telegram -- $REPO/llm-notify mcp
-# 5. Paste the CLAUDE.md snippet below into ~/.claude/CLAUDE.md, start a NEW Claude session
+# 5. Hooks (for /sessions and /status) + allow the two tools without prompts
+llm-notify claude-setup
+# 6. Paste the CLAUDE.md snippet below into ~/.claude/CLAUDE.md, start a NEW Claude session
 ```
 
 Then, in any task: *"... notify me on Telegram when done, ask me there if you're blocked."*
@@ -96,10 +100,11 @@ Then, in any task: *"... notify me on Telegram when done, ask me there if you're
 * **notify**: one `sendMessage` call.
 * **ask**: sends the question (with optional buttons), then waits for your reply by **long polling**
   (`getUpdates`): an outbound HTTPS request that Telegram holds open until a message arrives.
-* **The broker** is a small background process that starts on the first `ask` and exits after 10 idle
-  minutes. It exists because Telegram allows only **one** poller per bot, and an update read by one
-  poller is gone for the others. With several agents waiting at once, the broker does the polling
-  and sends each reply to the agent that asked. You never start it yourself.
+* **The broker** is a small background process that starts on demand, runs while any agent session
+  is open (or a question is waiting), and exits after 10 idle minutes. It exists because Telegram
+  allows only **one** poller per bot, and an update read by one poller is gone for the others. It
+  does the polling, sends each reply to the agent that asked, and answers `/sessions` and `/status`.
+  You never start it yourself.
 
 ### Answering in Telegram
 | You do | Result |
@@ -112,6 +117,39 @@ Then, in any task: *"... notify me on Telegram when done, ask me there if you're
 
 Answered questions are marked ✅ and lose their buttons. A question nobody answers in time is marked ⏱,
 and one whose agent was stopped is marked ✖.
+
+### Checking on your sessions from Telegram (read-only)
+| Command | What you get |
+|---|---|
+| `/sessions` | Every open agent session: number, project, and what it's doing now. Each one has a "Status of" button |
+| `/status 2` or `/status parser` | Session 2, or the session whose project starts with "parser", sends you a summary |
+| `/status` | The same, when only one session is open |
+
+```text
+4 active session(s):
+
+1. parser-service  ⚙️ working: Bash: Run unit tests (12s ago)
+2. infra-scripts   ✋ waiting for your approval in the terminal (3 min ago)
+3. etl-jobs        ❓ waiting for your answer (3 min ago): Overwrite prod table?
+4. llm-notify      💤 idle: finished, waiting for your input (12 min ago)
+```
+
+What `/status` does depends on the session's state:
+* **Working:** the agent gets a fixed request at its next step, and replies with a 2–4 line summary
+  (what it's doing, progress, what's next, blockers) through `notify`. If it's in a long command and
+  doesn't reply within 2 minutes, you get its last known state instead.
+* **Idle, waiting for approval, or waiting for your answer:** you get the last known state at once, plus
+  the start of the agent's last message (300 characters max, filtered for secrets). An idle agent can't be
+  woken from Telegram.
+
+How it knows:
+* Each Claude Code session's `llm-notify mcp` process registers with the broker while the session lives.
+* Claude Code **hooks** (`llm-notify hook`, installed by `llm-notify claude-setup`) report what the session
+  is doing. They send only the tool name and a short target: the file name, the description of a shell
+  command, or a domain. Never file contents, command output, or your prompts.
+
+**Strictly read-only.** Nothing you type in Telegram ever reaches an agent. `/status` adds only one
+fixed, built-in sentence ("the user asked for a status update…"), and it can't start, stop or steer anything.
 
 ---
 
@@ -182,16 +220,18 @@ claude mcp list | grep telegram        # → telegram: ... - ✔ Connected
 ```
 This gives Claude two tools: `mcp__telegram__notify` and `mcp__telegram__ask`.
 
-**b) Let the tools run without permission prompts.** Otherwise an agent can stall on a prompt while
-you're away. Add them to `~/.claude/settings.json`:
-```json
-{
-  "permissions": {
-    "allow": ["mcp__telegram__notify", "mcp__telegram__ask"]
-  }
-}
+**b) Hooks and permissions.** Run this in a terminal or with Claude's `!` prefix:
+```bash
+llm-notify claude-setup            # or --print to only show the JSON it adds
 ```
-(Merge into the existing `permissions` block if you have one. Not needed if you always run in auto mode.)
+It backs up `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) and then merges in:
+* `permissions.allow` for `mcp__telegram__notify` and `mcp__telegram__ask`, so an agent never stalls
+  on a permission prompt while you're away;
+* `hooks` for SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Notification and Stop, running
+  `llm-notify hook` (5 s timeout). These feed `/sessions` and `/status`. They're optional: notify and ask
+  work without them.
+
+Running it again is safe: it doesn't add anything twice.
 
 **c) Tell agents when to use it.** Add to `~/.claude/CLAUDE.md`:
 ```markdown
@@ -258,8 +298,10 @@ fi
 | `llm-notify test [--ask]` | Send a test notification (and question) |
 | `llm-notify notify MSG [--title T]` | Send a notification |
 | `llm-notify ask Q [--options "A,B"] [--timeout MIN] [--title T]` | Ask and wait (default 30 min, max 240) |
-| `llm-notify status` | Show config, broker, open questions |
+| `llm-notify status` | Show config, broker, open questions, sessions |
+| `llm-notify claude-setup [--print]` | Add hooks + tool permissions to Claude Code settings |
 | `llm-notify mcp` | MCP server on stdio (used by Claude Code) |
+| `llm-notify hook` | Claude Code hook (reads event JSON on stdin; used by the settings above) |
 
 Messages are labeled with `--title`, or by default with the current folder name, so you can tell
 which project is talking. Set `LLM_NOTIFY_LABEL` to override the default.
@@ -279,6 +321,7 @@ Any agent that supports MCP (Cursor, Codex, etc.) can use the same server: comma
 | Other users on the same machine | Broker socket lives in `$XDG_RUNTIME_DIR/llm-notify/` (700), socket mode 600, and the peer's uid is checked. |
 | Sensitive data in Telegram | Bot chats are **not end-to-end encrypted** and are stored by Telegram. The tool descriptions and the CLAUDE.md snippet limit agents to short status lines. `redact.py` strips secret-looking strings (keys, tokens, passwords, JWTs, private keys, URL credentials) and caps length at 1500 characters. It's a safety net, not a guarantee. If you use it for work, check your employer's policy on Telegram. |
 | Someone hijacks your Telegram account and steers an agent | A reply only answers the question that was asked. Agents are told not to act on unrelated or destructive instructions from a reply. Claude Code's permission system stays in charge, and nothing approves tool use from Telegram. **Turn on Telegram two-step verification.** |
+| `/sessions` and `/status` | Read-only. Hooks report only coarse activity (tool name and a short target). `/status` sends an agent one fixed built-in sentence and never anything you typed. An idle agent can't be woken. Only your account can use the commands. |
 | Stale messages answering new questions | The broker discards old messages on start. Replies to closed questions are rejected, and every button carries a random per-question id. |
 
 ---
@@ -291,7 +334,9 @@ Any agent that supports MCP (Cursor, Codex, etc.) can use the same server: comma
 | `... readable by other users` | `chmod 600 ~/.config/llm-notify/config.json` |
 | `llm-notify: command not found` | Add `~/.local/bin` to `PATH`, or call `$REPO/llm-notify` directly. |
 | Claude doesn't have the tools | `claude mcp list` should show `telegram ✔ Connected`; start a **new** session. |
-| Agent waits on a permission prompt | Add the two allow rules (step 5b). |
+| Agent waits on a permission prompt | Run `llm-notify claude-setup` (step 5b). |
+| `/sessions` says "no activity info" | Hooks not installed: run `llm-notify claude-setup`, then start a new session. |
+| A session is missing from `/sessions` | It started before the MCP server was registered, or it uses another `CLAUDE_CONFIG_DIR`. Restart it, or register in that config too. |
 | `Unauthorized` | Token wrong or revoked; run setup again. |
 | `Conflict: terminated by other getUpdates request` in the log | Something else polls the same bot (another machine, another tool, `setup` running). Use one bot per machine. |
 | Long `ask` cut off by Claude Code | Raise `MCP_TOOL_TIMEOUT` (milliseconds) in the `env` block of `~/.claude/settings.json`. |
@@ -310,7 +355,8 @@ polling the same bot would steal each other's updates.
 | `llm-notify` | Entry point (CLI + `mcp` + internal `broker`) |
 | `llm_notify/mcp_server.py` | MCP server: `notify`, `ask` tools and their descriptions |
 | `llm_notify/client.py` | Sends notifications; talks to / auto-starts the broker |
-| `llm_notify/broker.py` | Polls Telegram, checks the sender, routes answers |
+| `llm_notify/broker.py` | Polls Telegram, checks the sender, routes answers, session registry, `/sessions` `/status` |
+| `llm_notify/hook.py` | Claude Code hook: reports session activity, delivers `/status` requests |
 | `llm_notify/redact.py` | Outbound secret filter |
 | `llm_notify/config.py`, `tg.py` | Config file handling; minimal Bot API client |
 | `tests/` | End-to-end tests against a fake Telegram API |
@@ -319,7 +365,7 @@ polling the same bot would steal each other's updates.
 
 ## Tests
 ```bash
-cd $REPO && python3 -m unittest discover -s tests -v    # ~16 s, no network, no real bot needed
+cd $REPO && python3 -m unittest discover -s tests -v    # ~25 s, no network, no real bot needed
 ```
 
 ## Uninstall
@@ -328,7 +374,7 @@ claude mcp remove --scope user telegram
 rm ~/.local/bin/llm-notify
 rm -r ~/.config/llm-notify
 ```
-Then remove the allow rules from `~/.claude/settings.json` and the section from `~/.claude/CLAUDE.md`,
+Then remove the allow rules and the `llm-notify hook` entries from `~/.claude/settings.json` and the section from `~/.claude/CLAUDE.md`,
 and delete the bot in @BotFather (`/deletebot`).
 
 ## License

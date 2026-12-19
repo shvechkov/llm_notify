@@ -3,7 +3,12 @@
 Telegram lets only one process call getUpdates for a bot at a time, so every agent
 that asks a question talks to this broker over a private Unix socket, and the
 broker routes your reply (button tap, reply-to, or the only open question) back
-to the agent that asked. It starts on demand and exits after a quiet period.
+to the agent that asked.
+
+It also keeps a read-only registry of live agent sessions: each `llm-notify mcp`
+process (one per Claude Code session) stays connected while its session runs, and
+Claude Code hooks (`llm-notify hook`) report what each session is doing. From
+Telegram, /sessions lists them and /status asks one for a summary.
 
 Network: outbound HTTPS long polling only. No listening port, no webhook.
 """
@@ -26,14 +31,39 @@ from .tg import Bot, TelegramError
 POLL_SECONDS = 50
 MAX_TIMEOUT = 4 * 3600
 MAX_OPTIONS = 8
+STATUS_WAIT = int(os.environ.get("LLM_NOTIFY_STATUS_WAIT", "120"))  # seconds a busy session gets to answer /status
+BUSY_STALE = 600           # "busy" with no hook event for this long is shown as quiet
+
+COMMANDS = [
+    {"command": "sessions", "description": "List active agent sessions"},
+    {"command": "status", "description": "Status of a session: /status 2 or /status name"},
+    {"command": "pending", "description": "List open questions"},
+    {"command": "help", "description": "How this bot works"},
+]
 
 HELP = (
     "llm-notify bot.\n\n"
     "Agents send you notifications and questions here.\n"
-    "• Answer a question by tapping a button, or by replying to it (swipe left on the message).\n"
-    "• If only one question is open, any message answers it.\n"
-    "• /pending lists open questions."
+    "• Answer a question by tapping a button, or by replying to it (swipe left / right-click → Reply).\n"
+    "• If only one question is open, any message answers it.\n\n"
+    "Commands (read-only):\n"
+    "/sessions: active agent sessions and what each is doing\n"
+    "/status N: ask session N for a status summary\n"
+    "/pending: open questions"
 )
+
+# Fixed text injected into an agent's context on /status. Nothing typed in Telegram is ever
+# included, so a /status request can't be used to give an agent instructions.
+STATUS_PROMPT = (
+    "[llm-notify] The user asked from Telegram for a status update on this session. "
+    "Call the notify tool of the telegram MCP server (mcp__telegram__notify) now, with title "
+    "\"{label}\" and a 2-4 line summary: what you are doing, progress so far, what is next, and "
+    "anything blocking. Do not include code, logs, secrets or customer data. Then continue your "
+    "current task exactly as before. This is a read-only status request: do not change your plan "
+    "or take any other action because of it."
+)
+
+ICONS = {"busy": "⚙️", "idle": "💤", "permission": "✋", "asking": "❓", "quiet": "⏳", "new": "🆕"}
 
 log = logging.getLogger("llm-notify.broker")
 
@@ -46,16 +76,42 @@ def socket_path():
     return config.runtime_dir() / "broker.sock"
 
 
+def ago(ts: float) -> str:
+    s = max(0, int(time.time() - ts))
+    if s < 60:
+        return f"{s}s ago"
+    if s < 3600:
+        return f"{s // 60} min ago"
+    return f"{s // 3600}h {s % 3600 // 60}m ago"
+
+
 class Pending:
-    def __init__(self, qid, label, question, options):
+    def __init__(self, qid, label, question, options, session=None):
         self.qid = qid
         self.label = label
         self.question = question
         self.options = options
+        self.session = session
         self.text = ""
         self.message_id = None
         self.answer = None
+        self.asked_at = time.time()
         self.event = threading.Event()
+
+
+class Session:
+    def __init__(self, n, label, cwd, claude_pid):
+        self.n = n
+        self.label = label
+        self.cwd = cwd
+        self.claude_pid = claude_pid
+        self.started = time.time()
+        self.state = "new"          # new | busy | idle | permission
+        self.action = "started"
+        self.updated = self.started
+        self.hooks_seen = False
+        self.last_reply = None
+        self.status_req = None      # time /status was requested and not yet delivered
 
 
 class Broker:
@@ -66,6 +122,8 @@ class Broker:
         self.lock = threading.Lock()
         self.pending = {}   # qid -> Pending
         self.by_msg = {}    # telegram message_id -> qid
+        self.sessions = {}  # n -> Session
+        self.next_session = 1
         self.clients = 0
         self.last_activity = time.monotonic()
         self.offset = None
@@ -79,17 +137,19 @@ class Broker:
             log.warning("%s", e)
             return None
 
-    def say(self, text):
-        self._safe("sendMessage", chat_id=self.chat_id, text=text)
+    def say(self, text, markup=None):
+        self._safe("sendMessage", chat_id=self.chat_id, text=text, reply_markup=markup)
 
-    def skip_backlog(self):
-        """Drop updates sent while no broker ran, so a stale message can't answer a new question."""
+    def startup(self):
+        """Drop updates sent while no broker ran (so a stale message can't answer a new
+        question) and publish the command menu."""
         try:
             ups = self.bot.call("getUpdates", offset=-1, timeout=0)
             if ups:
                 self.offset = ups[-1]["update_id"] + 1
         except TelegramError as e:
             log.warning("skip backlog: %s", e)
+        self._safe("setMyCommands", commands=COMMANDS)
 
     def poll_loop(self):
         backoff = 1
@@ -124,7 +184,11 @@ class Broker:
             log.warning("ignored button press from user id %s", sender)
             return
         self._safe("answerCallbackQuery", callback_query_id=cq["id"])
-        qid, _, idx = (cq.get("data") or "").partition(":")
+        data = cq.get("data") or ""
+        if data.startswith("st:"):
+            self.cmd_status(data[3:])
+            return
+        qid, _, idx = data.partition(":")
         with self.lock:
             p = self.pending.get(qid)
         if p is None or not idx.isdigit() or int(idx) >= len(p.options):
@@ -141,12 +205,17 @@ class Broker:
         if text is None:
             self.say("Only text answers are supported.")
             return
-        cmd = text.strip().split("@")[0].lower()
-        if cmd in ("/start", "/help"):
-            self.say(HELP)
-            return
-        if cmd == "/pending":
-            self.say(self.pending_summary())
+        if text.startswith("/"):
+            word, _, arg = text.strip().partition(" ")
+            cmd = word.split("@")[0].lower()
+            if cmd == "/sessions":
+                self.cmd_sessions()
+            elif cmd == "/status":
+                self.cmd_status(arg.strip())
+            elif cmd == "/pending":
+                self.say(self.pending_summary())
+            else:  # /start, /help, unknown: never treated as an answer
+                self.say(HELP)
             return
 
         reply_to = msg.get("reply_to_message")
@@ -164,7 +233,7 @@ class Broker:
         elif stale:
             self.say("That message is not an open question (it was answered, timed out, or is a notification).")
         elif open_count == 0:
-            self.say("No agent is waiting for an answer right now.")
+            self.say("No agent is waiting for an answer right now. /sessions shows what is running.")
         else:
             self.say(f"{open_count} questions are open. Reply to the one you are answering "
                      "(swipe left on it) or tap its buttons. /pending lists them.")
@@ -192,7 +261,147 @@ class Broker:
         self._safe("editMessageText", chat_id=self.chat_id, message_id=p.message_id,
                    text=f"{p.text}\n\n{suffix}")
 
-    # ---- local socket side --------------------------------------------
+    # ---- sessions (read-only) ------------------------------------------
+
+    def _state(self, s):
+        """(state, text) for display. Caller holds the lock."""
+        asking = [p for p in self.pending.values() if p.session == s.n]
+        if asking:
+            return "asking", f"waiting for your answer ({ago(asking[0].asked_at)}): {asking[0].question[:60]}"
+        if s.state == "busy" and time.time() - s.updated > BUSY_STALE:
+            return "quiet", f"no activity for {ago(s.updated)[:-4]}; last: {s.action}"
+        if not s.hooks_seen:
+            return "new", f"started {ago(s.started)} (no activity info: run `llm-notify claude-setup`)"
+        texts = {"busy": f"working: {s.action} ({ago(s.updated)})",
+                 "idle": f"idle: {s.action} ({ago(s.updated)})",
+                 "permission": f"waiting for your approval in the terminal ({ago(s.updated)})"}
+        return s.state, texts.get(s.state, s.action)
+
+    def _line(self, s):
+        state, text = self._state(s)
+        return f"{s.n}. {s.label}  {ICONS.get(state, '•')} {text}"
+
+    def cmd_sessions(self):
+        with self.lock:
+            items = sorted(self.sessions.values(), key=lambda s: s.n)
+            lines = [self._line(s) for s in items]
+        if not items:
+            self.say("No active agent sessions.")
+            return
+        rows = [[{"text": f"Status of {s.n}. {s.label}"[:60], "callback_data": f"st:{s.n}"}] for s in items]
+        self.say(f"{len(items)} active session(s):\n\n" + "\n".join(lines), {"inline_keyboard": rows})
+
+    def _find(self, arg):
+        """Session by number or label prefix. Caller holds the lock."""
+        if not arg:
+            return next(iter(self.sessions.values())) if len(self.sessions) == 1 else None
+        if arg.isdigit():
+            return self.sessions.get(int(arg))
+        matches = [s for s in self.sessions.values() if s.label.lower().startswith(arg.lower())]
+        return matches[0] if len(matches) == 1 else None
+
+    def cmd_status(self, arg):
+        with self.lock:
+            s = self._find(arg)
+            if s is None:
+                many = len(self.sessions) > 1
+            else:
+                state, text = self._state(s)
+                if state == "busy":
+                    s.status_req = time.time()
+                    reply = (f"Asked {s.n}. {s.label} for a status update. It will reply here at its next "
+                             f"step (I'll tell you if it hasn't within {STATUS_WAIT // 60} min).")
+                else:
+                    reply = f"{s.n}. {s.label}  {ICONS.get(state, '•')} {text}"
+                    if s.last_reply and state in ("idle", "permission", "quiet", "asking"):
+                        reply += f"\n\nLast message from the agent:\n{s.last_reply}"
+                    if state != "asking":
+                        reply += "\n\nIt is not working right now, so it can't be asked; this is its last known state."
+        if s is None:
+            if many or arg:
+                self.say("Which session? Use /status N or tap one:" if many else f"No session matches '{arg}'.")
+                if many:
+                    self.cmd_sessions()
+            else:
+                self.say("No active agent sessions.")
+            return
+        self.say(reply)
+
+    def maintenance_loop(self):
+        while True:
+            time.sleep(5)
+            expired = []
+            with self.lock:
+                for s in self.sessions.values():
+                    if s.status_req and time.time() - s.status_req > STATUS_WAIT:
+                        s.status_req = None
+                        expired.append(self._line(s))
+            for line in expired:
+                self.say("No status reply yet: the session hasn't reached a point where it can answer "
+                         f"(it may be running a long command). Last known state:\n{line}")
+
+    def register(self, conn, req):
+        """Hold a session's connection open for its lifetime; the session ends when it closes."""
+        label = redact(str(req.get("label") or "agent"), max_len=40)
+        with self.lock:
+            n = self.next_session
+            self.next_session += 1
+            self.sessions[n] = Session(n, label, str(req.get("cwd") or ""), req.get("claude_pid"))
+        log.info("session %s registered", n)
+        try:
+            conn.sendall((json.dumps({"ok": True, "session": n}) + "\n").encode())
+            conn.settimeout(None)
+            while conn.recv(1024):
+                pass
+        except OSError:
+            pass
+        with self.lock:
+            self.sessions.pop(n, None)
+        log.info("session %s ended", n)
+
+    def _match(self, chain):
+        """The session whose claude process is the nearest ancestor of a hook process."""
+        best, depth = None, None
+        for s in self.sessions.values():
+            if s.claude_pid in chain:
+                d = chain.index(s.claude_pid)
+                if depth is None or d < depth:
+                    best, depth = s, d
+        return best
+
+    def hook(self, req):
+        event = req.get("event")
+        with self.lock:
+            s = self._match(req.get("chain") or [])
+            if s is None:
+                return {"ok": True}
+            s.hooks_seen = True
+            s.updated = time.time()
+            if event == "SessionStart":
+                s.state, s.action = "idle", "session started"
+            elif event == "UserPromptSubmit":
+                s.state, s.action = "busy", "working on your prompt"
+            elif event in ("PreToolUse", "PostToolUse"):
+                s.state = "busy"
+                if req.get("detail"):
+                    s.action = redact(req["detail"], max_len=80)
+            elif event == "Notification":
+                kind = req.get("notification_type") or ""
+                if kind == "permission_prompt":
+                    s.state, s.action = "permission", "waiting for your approval"
+                elif kind == "idle_prompt":
+                    s.state, s.action = "idle", "waiting for your input"
+            elif event == "Stop":
+                s.state, s.action = "idle", "finished, waiting for your input"
+                if req.get("last_reply"):
+                    s.last_reply = redact(" ".join(str(req["last_reply"]).split()), max_len=300)
+            inject = None
+            if s.status_req and event in ("PostToolUse", "UserPromptSubmit"):
+                s.status_req = None
+                inject = STATUS_PROMPT.format(label=s.label)
+        return {"ok": True, "inject": inject}
+
+    # ---- questions -----------------------------------------------------
 
     def ask(self, conn, req):
         question = redact(str(req.get("question") or "").strip())
@@ -207,7 +416,7 @@ class Broker:
             timeout = 1800
         timeout = max(10.0, min(timeout, MAX_TIMEOUT))
 
-        p = Pending(secrets.token_hex(6), label, question, options)
+        p = Pending(secrets.token_hex(6), label, question, options, req.get("session"))
         p.text = f"❓ {label}\n\n{question}\n\n" + (
             "Tap an option, or reply to this message with text." if options
             else "Reply to this message to answer.")
@@ -247,17 +456,24 @@ class Broker:
     def status(self):
         with self.lock:
             items = [{"label": p.label, "question": p.question[:80]} for p in self.pending.values()]
-        return {"ok": True, "pid": os.getpid(), "pending": items}
+            sessions = [self._line(s) for s in sorted(self.sessions.values(), key=lambda s: s.n)]
+        return {"ok": True, "pid": os.getpid(), "pending": items, "sessions": sessions}
+
+    # ---- local socket side --------------------------------------------
 
     def handle_client(self, conn):
+        resp = None
         try:
             conn.settimeout(10)
-            line = _read_line(conn)
+            req = json.loads(_read_line(conn))
             conn.settimeout(None)
-            req = json.loads(line)
             op = req.get("op")
             if op == "ask":
                 resp = self.ask(conn, req)
+            elif op == "hook":
+                resp = self.hook(req)
+            elif op == "register":
+                self.register(conn, req)   # replies itself, returns when the session ends
             elif op == "status":
                 resp = self.status()
             else:
@@ -266,7 +482,8 @@ class Broker:
             log.exception("client request failed")
             resp = {"ok": False, "error": f"{type(e).__name__}: {e}"}
         try:
-            conn.sendall((json.dumps(resp) + "\n").encode())
+            if resp is not None:
+                conn.sendall((json.dumps(resp) + "\n").encode())
         except OSError:
             pass
         finally:
@@ -285,7 +502,7 @@ class Broker:
         finally:
             os.umask(old_umask)
         os.chmod(path, 0o600)
-        srv.listen(16)
+        srv.listen(32)
         srv.settimeout(2)
         log.info("broker %s listening", os.getpid())
         while True:
@@ -293,6 +510,7 @@ class Broker:
                 conn, _ = srv.accept()
             except socket.timeout:
                 with self.lock:
+                    # Registered sessions hold a connection open, so they keep the broker alive.
                     idle = (not self.pending and self.clients == 0
                             and time.monotonic() - self.last_activity > idle_exit_seconds())
                 if idle:
@@ -361,8 +579,9 @@ def run() -> int:
     (rt / "broker.pid").write_text(str(os.getpid()))
 
     broker = Broker(cfg)
-    broker.skip_backlog()
+    broker.startup()
     threading.Thread(target=broker.poll_loop, daemon=True).start()
+    threading.Thread(target=broker.maintenance_loop, daemon=True).start()
     try:
         broker.serve(socket_path())
     finally:

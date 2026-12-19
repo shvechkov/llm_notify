@@ -32,6 +32,7 @@ def setUpModule():
     os.environ["XDG_RUNTIME_DIR"] = tmp
     os.environ["LLM_NOTIFY_IDLE_EXIT"] = "5"
     os.environ["LLM_NOTIFY_LABEL"] = "tests"
+    os.environ["LLM_NOTIFY_STATUS_WAIT"] = "3"
     fake = FakeTelegram()
     config.save({"bot_token": TOKEN, "chat_id": ME, "user_id": ME, "api_base": fake.base})
 
@@ -196,6 +197,14 @@ class McpTest(unittest.TestCase):
                  "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t"}}})
             self.assertEqual(read()["result"]["serverInfo"]["name"], "llm-notify")
             rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            # the MCP server registers its session with the broker (in the background)
+            end = time.monotonic() + 15
+            while not any("tests" in line for line in (client.status() or {}).get("sessions", [])):
+                self.assertLess(time.monotonic(), end, "MCP session never registered")
+                time.sleep(0.2)
+            m = len(fake.sent)
+            fake.user_message("/sessions")
+            fake.wait_for("sent", lambda s: "tests" in s["text"] and "active session" in s["text"], after=m)
             rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             self.assertEqual({t["name"] for t in read()["result"]["tools"]}, {"notify", "ask"})
 
@@ -218,6 +227,90 @@ class McpTest(unittest.TestCase):
         finally:
             proc.stdin.close()
             proc.wait(5)
+
+
+def run_hook(payload):
+    out = subprocess.run([sys.executable, str(ENTRY), "hook"], input=json.dumps(payload),
+                         capture_output=True, text=True, timeout=10)
+    assert out.returncode == 0, out.stderr
+    return out.stdout
+
+
+class SessionsTest(unittest.TestCase):
+    """Read-only session registry: /sessions, /status, hooks."""
+
+    def setUp(self):
+        # Pretend this test process is a `claude` process: hooks run as its children.
+        self.conn = client._connect_or_start()
+        self.conn.sendall((json.dumps({"op": "register", "label": "proj-a", "cwd": "/x/proj-a",
+                                       "claude_pid": os.getpid()}) + "\n").encode())
+        self.n = json.loads(client.broker._read_line(self.conn))["session"]
+
+    def tearDown(self):
+        self.conn.close()
+
+    def command(self, text, pred):
+        m = len(fake.sent)
+        fake.user_message(text)
+        return fake.wait_for("sent", pred, after=m)
+
+    def test_sessions_and_status_flow(self):
+        self.assertEqual(run_hook({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                   "tool_input": {"command": "pytest -q", "description": "Run unit tests"}}), "")
+        msg = self.command("/sessions", lambda s: "proj-a" in s["text"])
+        self.assertIn("working: Bash: Run unit tests", msg["text"])
+        self.assertIn(f"st:{self.n}", json.dumps(msg["reply_markup"]))
+
+        # /status on a busy session: the fixed prompt is injected at its next tool call, once
+        self.command(f"/status {self.n}", lambda s: "Asked" in s["text"] and "proj-a" in s["text"])
+        out = json.loads(run_hook({"hook_event_name": "PostToolUse", "tool_name": "Bash"}))
+        ctx = out["hookSpecificOutput"]
+        self.assertEqual(ctx["hookEventName"], "PostToolUse")
+        self.assertIn("status update", ctx["additionalContext"])
+        self.assertIn('"proj-a"', ctx["additionalContext"])
+        self.assertEqual(run_hook({"hook_event_name": "PostToolUse", "tool_name": "Bash"}), "")
+
+        # idle: /status answers from the last known state, including the agent's last message
+        run_hook({"hook_event_name": "Stop", "last_assistant_message": "All done, 3 files changed. password=hunter2"})
+        msg = self.command("/status proj", lambda s: "proj-a" in s["text"])
+        self.assertIn("idle", msg["text"])
+        self.assertIn("All done, 3 files changed.", msg["text"])
+        self.assertNotIn("hunter2", msg["text"])
+        self.assertEqual(run_hook({"hook_event_name": "PostToolUse"}), "")  # nothing to inject
+
+        run_hook({"hook_event_name": "Notification", "notification_type": "permission_prompt",
+                  "message": "Claude needs your permission to use Bash"})
+        msg = self.command("/sessions", lambda s: "proj-a" in s["text"])
+        self.assertIn("waiting for your approval", msg["text"])
+
+    def test_button_and_status_timeout(self):
+        run_hook({"hook_event_name": "UserPromptSubmit", "prompt": "secret prompt text"})
+        msg = self.command("/sessions", lambda s: "proj-a" in s["text"])
+        self.assertNotIn("secret prompt text", msg["text"])  # prompts never leave the machine
+        m = len(fake.sent)
+        fake.press(f"st:{self.n}")
+        fake.wait_for("sent", lambda s: "Asked" in s["text"], after=m)
+        fake.wait_for("sent", lambda s: "No status reply yet" in s["text"], after=m, timeout=15)
+
+    def test_session_shows_open_question_and_ends(self):
+        t, box = ask_in_thread("Linked question?", None, 1, None, self.n)
+        fake.wait_for("sent", is_question("Linked question?"))
+        msg = self.command("/sessions", lambda s: "proj-a" in s["text"])
+        self.assertIn("waiting for your answer", msg["text"])
+        self.command("/unknown", lambda s: "Commands (read-only)" in s["text"])
+        self.assertTrue(t.is_alive(), "an unknown /command must not answer a question")
+        fake.user_message("ok")
+        t.join(10)
+        self.assertEqual(box.get("answer"), "ok")
+        self.conn.close()
+        time.sleep(0.5)
+        self.command("/sessions", lambda s: "No active agent sessions" in s["text"])
+
+    def test_unrelated_process_hook_is_ignored(self):
+        self.conn.close()
+        time.sleep(0.5)
+        self.assertEqual(client.send_hook({"event": "PreToolUse", "chain": [1234567], "detail": "x"}),
+                         {"ok": True})
 
 
 if __name__ == "__main__":

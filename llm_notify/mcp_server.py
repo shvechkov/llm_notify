@@ -65,6 +65,7 @@ INSTRUCTIONS = (
 )
 
 _out_lock = threading.Lock()
+_session = {"n": None}  # this session's number in the broker's /sessions list
 
 
 def _send(obj):
@@ -101,7 +102,7 @@ def _call_tool(mid, params):
                 threading.Thread(target=_heartbeat, args=(token, stop), daemon=True).start()
             try:
                 answer = client.ask(args["question"], args.get("options"),
-                                    args.get("timeout_minutes", 30), args.get("title"))
+                                    args.get("timeout_minutes", 30), args.get("title"), _session["n"])
                 _result(mid, f"The user answered: {answer}")
             except client.Timeout as e:
                 _result(mid, f"TIMEOUT: {e}. The user has not answered.")
@@ -118,6 +119,8 @@ def _call_tool(mid, params):
 
 
 def main() -> int:
+    threading.Thread(target=client.keep_session_registered,
+                     args=(lambda n: _session.update(n=n),), daemon=True).start()
     for line in sys.stdin:
         line = line.strip()
         if not line:

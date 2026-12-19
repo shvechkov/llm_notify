@@ -1,10 +1,15 @@
 """Command line: llm-notify {setup,test,notify,ask,status,mcp,broker}."""
 import argparse
 import getpass
+import json
+import os
+import shlex
+import shutil
 import sys
 import time
+from pathlib import Path
 
-from . import broker, client, config, mcp_server
+from . import broker, client, config, hook, mcp_server
 from .tg import Bot, TelegramError
 
 
@@ -97,6 +102,54 @@ def cmd_status(_args) -> int:
     print(f"broker: running, pid {st['pid']}, {len(st['pending'])} open question(s)")
     for p in st["pending"]:
         print(f"  - {p['label']}: {p['question']}")
+    sessions = st.get("sessions") or []
+    print(f"sessions: {len(sessions)}")
+    for line in sessions:
+        print(f"  {line}")
+    return 0
+
+
+def claude_settings_snippet() -> dict:
+    command = f"{shlex.quote(str(client.ENTRY))} hook"
+    hooks = {}
+    for event in hook.EVENTS:
+        group = {"hooks": [{"type": "command", "command": command, "timeout": 5}]}
+        if event in ("PreToolUse", "PostToolUse", "Notification", "SessionStart"):
+            group = {"matcher": "*", **group}
+        hooks[event] = [group]
+    return {"permissions": {"allow": ["mcp__telegram__notify", "mcp__telegram__ask"]}, "hooks": hooks}
+
+
+def cmd_claude_setup(args) -> int:
+    snippet = claude_settings_snippet()
+    if args.print:
+        print(json.dumps(snippet, indent=2))
+        return 0
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    path = Path(args.settings) if args.settings else base / "settings.json"
+    settings = json.loads(path.read_text()) if path.exists() else {}
+    if path.exists():
+        backup = path.with_name(path.name + ".bak-llm-notify")
+        shutil.copy2(path, backup)
+        print(f"backup: {backup}")
+    allow = settings.setdefault("permissions", {}).setdefault("allow", [])
+    added = [r for r in snippet["permissions"]["allow"] if r not in allow]
+    allow.extend(added)
+    command = f"{shlex.quote(str(client.ENTRY))} hook"
+    hooks = settings.setdefault("hooks", {})
+    new_events = []
+    for event, groups in snippet["hooks"].items():
+        existing = hooks.setdefault(event, [])
+        if any(h.get("command", "").endswith("llm-notify hook") for g in existing for h in g.get("hooks", [])):
+            continue
+        existing.extend(groups)
+        new_events.append(event)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(settings, indent=2) + "\n")
+    print(f"updated {path}")
+    print(f"  allowed tools: {', '.join(added) or 'already there'}")
+    print(f"  hooks ({command}): {', '.join(new_events) or 'already there'}")
+    print("Start a new Claude Code session (or /resume) for it to take effect.")
     return 0
 
 
@@ -125,6 +178,12 @@ def main(argv=None) -> int:
     p.set_defaults(fn=cmd_ask)
 
     sub.add_parser("status", help="show config and broker state").set_defaults(fn=cmd_status)
+    p = sub.add_parser("claude-setup", help="add llm-notify hooks + tool permissions to Claude Code settings")
+    p.add_argument("--print", action="store_true", help="only print the settings snippet")
+    p.add_argument("--settings", help="settings.json path (default: ~/.claude/settings.json)")
+    p.set_defaults(fn=cmd_claude_setup)
+
+    sub.add_parser("hook", help=argparse.SUPPRESS).set_defaults(fn=lambda a: hook.main())
     sub.add_parser("mcp", help="run the MCP server on stdio").set_defaults(fn=lambda a: mcp_server.main())
     sub.add_parser("broker", help=argparse.SUPPRESS).set_defaults(fn=lambda a: broker.run())
 

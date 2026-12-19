@@ -19,7 +19,9 @@ class Timeout(Exception):
 
 
 def default_label() -> str:
-    return os.environ.get("LLM_NOTIFY_LABEL") or Path.cwd().name or "agent"
+    project = os.environ.get("CLAUDE_PROJECT_DIR")  # set by Claude Code for MCP servers and hooks
+    return (os.environ.get("LLM_NOTIFY_LABEL") or (Path(project).name if project else "")
+            or Path.cwd().name or "agent")
 
 
 def notify(message: str, title: str | None = None) -> None:
@@ -29,12 +31,13 @@ def notify(message: str, title: str | None = None) -> None:
     Bot(cfg["bot_token"], cfg["api_base"]).call("sendMessage", chat_id=cfg["chat_id"], text=text)
 
 
-def ask(question: str, options=None, timeout_minutes: float = 30, title: str | None = None) -> str:
+def ask(question: str, options=None, timeout_minutes: float = 30, title: str | None = None,
+        session: int | None = None) -> str:
     """Block until the user answers on Telegram. Raises Timeout if nobody answers in time."""
     timeout = max(10.0, float(timeout_minutes) * 60)
     resp = _request({
         "op": "ask", "question": question, "options": list(options or []),
-        "timeout": timeout, "label": title or default_label(),
+        "timeout": timeout, "label": title or default_label(), "session": session,
     }, wait=timeout + 120)
     if resp.get("ok"):
         return resp["answer"]
@@ -107,3 +110,51 @@ def _request(req: dict, wait: float) -> dict:
             s.close()
         time.sleep(0.5)
     raise RuntimeError(f"could not reach the llm-notify broker; see {config.runtime_dir() / 'broker.log'}")
+
+
+def keep_session_registered(on_change, stop=None):
+    """Register this agent session with the broker and hold the connection for the session's
+    lifetime (the broker shows it in /sessions). Reconnects if the broker restarts.
+    Runs forever; call it in a daemon thread. on_change(session_number_or_None)."""
+    backoff = 1
+    while not (stop and stop.is_set()):
+        try:
+            config.load()
+        except config.ConfigError:
+            return  # not set up: nothing to register with
+        s = None
+        try:
+            s = _connect_or_start()
+            s.settimeout(10)
+            s.sendall((json.dumps({"op": "register", "label": default_label(), "cwd": os.getcwd(),
+                                   "claude_pid": os.getppid()}) + "\n").encode())
+            resp = json.loads(broker._read_line(s) or b"{}")
+            on_change(resp.get("session"))
+            backoff = 1
+            s.settimeout(None)
+            while s.recv(1024):
+                pass
+        except Exception:
+            pass
+        finally:
+            if s:
+                s.close()
+            on_change(None)
+        time.sleep(backoff)
+        backoff = min(backoff * 2, 30)
+
+
+def send_hook(req: dict, timeout: float = 2) -> dict:
+    """Report a hook event to a running broker. Never starts one, never raises."""
+    try:
+        s = _connect()
+    except OSError:
+        return {}
+    try:
+        s.settimeout(timeout)
+        s.sendall((json.dumps(dict(req, op="hook")) + "\n").encode())
+        return json.loads(broker._read_line(s) or b"{}")
+    except (OSError, ValueError):
+        return {}
+    finally:
+        s.close()
