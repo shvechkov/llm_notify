@@ -313,5 +313,65 @@ class SessionsTest(unittest.TestCase):
                          {"ok": True})
 
 
+class AccountsTest(unittest.TestCase):
+    """Several Telegram accounts of the same person: pairing, broadcast, answer from any."""
+    OTHER = 43
+
+    def _set_accounts(self, extra):
+        cfg = config.load()
+        cfg["users"] = [u for u in cfg["users"] if u["user_id"] != self.OTHER] + extra
+        config.save(cfg)
+        client.reload_broker()
+
+    def tearDown(self):
+        self._set_accounts([])
+
+    def test_pair_broadcast_answer_and_remove(self):
+        start = len(fake.sent)
+        box = {}
+        t = threading.Thread(target=lambda: box.update(r=client.pair("abcdef1234", 20)), daemon=True)
+        t.start()
+        time.sleep(2)  # broker is now waiting for the code
+        fake.user_message("/start wrongcode99", user_id=self.OTHER, chat_id=self.OTHER)
+        fake.user_message("hello?", user_id=self.OTHER, chat_id=self.OTHER)
+        time.sleep(1)
+        self.assertTrue(t.is_alive(), "a wrong code must not pair")
+        fake.user_message("/start abcdef1234", user_id=self.OTHER, chat_id=self.OTHER)
+        t.join(10)
+        self.assertEqual((box["r"]["user_id"], box["r"]["chat_id"]), (self.OTHER, self.OTHER))
+        self.assertFalse(any(m["chat_id"] == self.OTHER for m in fake.sent[start:]),
+                         "nothing is sent to an account before it is added")
+
+        self._set_accounts([{"user_id": self.OTHER, "chat_id": self.OTHER, "name": "Phone 2"}])
+        n = len(fake.sent)
+        client.notify("hello both")
+        fake.wait_for("sent", lambda m: m["chat_id"] == ME and "hello both" in m["text"], after=n)
+        fake.wait_for("sent", lambda m: m["chat_id"] == self.OTHER and "hello both" in m["text"], after=n)
+
+        n = len(fake.sent)
+        ta, ans = ask_in_thread("Both accounts?", None, 1)
+        fake.wait_for("sent", lambda m: m["chat_id"] == ME and "Both accounts?" in m["text"], after=n)
+        copy = fake.wait_for("sent", lambda m: m["chat_id"] == self.OTHER and "Both accounts?" in m["text"], after=n)
+        fake.user_message("from phone 2", user_id=self.OTHER, chat_id=self.OTHER, reply_to=copy["message_id"])
+        ta.join(10)
+        self.assertEqual(ans.get("answer"), "from phone 2")
+        for chat in (ME, self.OTHER):
+            fake.wait_for("edits", lambda e, c=chat: e["chat_id"] == c and "Both accounts?" in e["text"]
+                          and "✅ Answered: from phone 2 (by Phone 2)" in e["text"])
+
+        m = len(fake.sent)
+        fake.user_message("/pending", user_id=self.OTHER, chat_id=self.OTHER)
+        reply = fake.wait_for("sent", lambda s: "open question" in s["text"], after=m)
+        self.assertEqual(reply["chat_id"], self.OTHER, "command replies go to the account that asked")
+
+        self._set_accounts([])  # remove it again
+        n = len(fake.sent)
+        client.notify("only first")
+        fake.wait_for("sent", lambda m: "only first" in m["text"], after=n)
+        fake.user_message("/sessions", user_id=self.OTHER, chat_id=self.OTHER)
+        time.sleep(1.5)
+        self.assertFalse(any(m["chat_id"] == self.OTHER for m in fake.sent[n:]), "removed account is ignored")
+
+
 if __name__ == "__main__":
     unittest.main()

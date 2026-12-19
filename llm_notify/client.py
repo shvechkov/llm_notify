@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import broker, config
 from .redact import redact
-from .tg import Bot
+from .tg import Bot, TelegramError
 
 ENTRY = Path(__file__).resolve().parent.parent / "llm-notify"
 
@@ -28,7 +28,15 @@ def notify(message: str, title: str | None = None) -> None:
     cfg = config.load()
     label = redact(title or default_label(), max_len=60)
     text = f"🔔 {label}\n\n{redact(message)}"
-    Bot(cfg["bot_token"], cfg["api_base"]).call("sendMessage", chat_id=cfg["chat_id"], text=text)
+    bot = Bot(cfg["bot_token"], cfg["api_base"])
+    errors = []
+    for u in cfg["users"]:  # every connected account gets it
+        try:
+            bot.call("sendMessage", chat_id=u["chat_id"], text=text)
+        except TelegramError as e:
+            errors.append(e)
+    if len(errors) == len(cfg["users"]):
+        raise errors[0]
 
 
 def ask(question: str, options=None, timeout_minutes: float = 30, title: str | None = None,
@@ -158,3 +166,25 @@ def send_hook(req: dict, timeout: float = 2) -> dict:
         return {}
     finally:
         s.close()
+
+
+def pair(code: str, timeout: float = 300) -> dict:
+    """Wait (through the broker, which owns polling) for a new account to send the one-time code."""
+    resp = _request({"op": "pair", "code": code, "timeout": timeout}, wait=timeout + 60)
+    if resp.get("ok"):
+        return resp
+    if resp.get("timeout"):
+        raise Timeout(f"no code received within {timeout / 60:g} minutes")
+    raise RuntimeError(resp.get("error", "unknown broker error"))
+
+
+def reload_broker() -> None:
+    """Tell a running broker to re-read the config (accounts). No-op if none is running."""
+    try:
+        s = _connect()
+    except OSError:
+        return
+    with s:
+        s.settimeout(10)
+        s.sendall(b'{"op": "reload"}\n')
+        broker._read_line(s)

@@ -84,8 +84,9 @@ class FakeTelegram:
             msg["reply_to_message"] = {"message_id": reply_to}
         self.push({"message": msg})
 
-    def press(self, data, user_id=ME):
-        self.push({"callback_query": {"id": "cb", "from": {"id": user_id}, "data": data}})
+    def press(self, data, user_id=ME, chat_id=None):
+        self.push({"callback_query": {"id": "cb", "from": {"id": user_id}, "data": data,
+                                      "message": {"chat": {"id": chat_id or user_id}}}})
 
     def wait_for(self, attr, pred, timeout=10, after=0):
         """Wait for a sent message / edit (index >= after) matching pred; return it."""

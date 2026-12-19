@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 
 DEFAULT_API_BASE = "https://api.telegram.org"
-REQUIRED = ("bot_token", "chat_id", "user_id")
 
 
 class ConfigError(Exception):
@@ -38,11 +37,15 @@ def load() -> dict:
         cfg = json.loads(path.read_text())
     except ValueError as e:
         raise ConfigError(f"{path} is not valid JSON: {e}") from None
-    missing = [k for k in REQUIRED if not cfg.get(k)]
-    if missing:
-        raise ConfigError(f"{path} is missing {', '.join(missing)}. Run: llm-notify setup")
-    cfg["chat_id"] = int(cfg["chat_id"])
-    cfg["user_id"] = int(cfg["user_id"])
+    users = cfg.get("users")
+    if not users and cfg.get("user_id") and cfg.get("chat_id"):  # single-account format of v0.1
+        users = [{"user_id": cfg["user_id"], "chat_id": cfg["chat_id"]}]
+    if not cfg.get("bot_token") or not users:
+        raise ConfigError(f"{path} is missing the bot token or accounts. Run: llm-notify setup")
+    cfg["users"] = [{"user_id": int(u["user_id"]), "chat_id": int(u["chat_id"]), "name": u.get("name") or ""}
+                    for u in users]
+    cfg.pop("user_id", None)
+    cfg.pop("chat_id", None)
     cfg.setdefault("api_base", DEFAULT_API_BASE)
     return cfg
 

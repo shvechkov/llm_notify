@@ -3,6 +3,7 @@ import argparse
 import getpass
 import json
 import os
+import secrets
 import shlex
 import shutil
 import sys
@@ -17,6 +18,9 @@ def cmd_setup(args) -> int:
     print("Step 1. In Telegram, open @BotFather, send /newbot, choose a name and a username,\n"
           "        and copy the token it gives you (looks like 123456789:AA...).\n"
           "        Recommended: in @BotFather also run /setjoingroups -> Disable.\n")
+    if config.config_path().exists():
+        print(f"Note: this replaces {config.config_path()}. To add another Telegram account to the\n"
+              f"existing bot instead, press Ctrl+C and run: llm-notify add-account\n")
     token = getpass.getpass("Paste the bot token (input is hidden): ").strip()
     bot = Bot(token, args.api_base)
     try:
@@ -52,13 +56,14 @@ def cmd_setup(args) -> int:
             if answer.strip().lower() != "y":
                 continue
             bot.call("getUpdates", offset=offset, timeout=0)  # confirm, so the broker won't see it
-            path = config.save({"bot_token": token, "chat_id": m["chat"]["id"], "user_id": who["id"],
-                                "api_base": args.api_base})
+            path = config.save({"bot_token": token, "api_base": args.api_base,
+                                "users": [{"user_id": who["id"], "chat_id": m["chat"]["id"], "name": name}]})
             bot.call("sendMessage", chat_id=m["chat"]["id"],
                      text="✅ llm-notify is set up. Agents will notify you and ask questions here.\n"
                           "Messages from anyone else are ignored.")
             print(f"\nDone. Config saved to {path} (mode 600).\n"
-                  f"Only messages from user id {who['id']} will be accepted.")
+                  f"Only messages from user id {who['id']} will be accepted.\n"
+                  f"More Telegram accounts of yours: llm-notify add-account")
             return 0
     print("Timed out waiting for your message. Run setup again.")
     return 1
@@ -92,7 +97,8 @@ def cmd_ask(args) -> int:
 def cmd_status(_args) -> int:
     try:
         cfg = config.load()
-        print(f"config: {config.config_path()} (user id {cfg['user_id']})")
+        ids = ", ".join(str(u["user_id"]) for u in cfg["users"])
+        print(f"config: {config.config_path()} ({len(cfg['users'])} account(s): {ids})")
     except config.ConfigError as e:
         print(e)
     st = client.status()
@@ -106,6 +112,61 @@ def cmd_status(_args) -> int:
     print(f"sessions: {len(sessions)}")
     for line in sessions:
         print(f"  {line}")
+    return 0
+
+
+def cmd_add_account(args) -> int:
+    cfg = config.load()
+    bot = Bot(cfg["bot_token"], cfg["api_base"])
+    me = bot.call("getMe")
+    code = secrets.token_hex(5)
+    print(f"From the Telegram account you want to add, open this link and press Start:\n\n"
+          f"  https://t.me/{me['username']}?start={code}\n\n"
+          f"(or open @{me['username']} and send: {code})\n"
+          f"The code works once, for {args.timeout:g} minutes. Waiting...")
+    try:
+        who = client.pair(code, args.timeout * 60)
+    except client.Timeout as e:
+        print(f"Timed out: {e}.")
+        return 2
+    handle = f"@{who['username']}" if who.get("username") else "no username"
+    if any(u["user_id"] == who["user_id"] for u in cfg["users"]):
+        print(f"{who['name']} ({handle}) is already connected.")
+        return 0
+    if input(f"\nCode received from {who['name']} ({handle}, user id {who['user_id']}). "
+             f"Add this account? [y/N] ").strip().lower() != "y":
+        print("Not added.")
+        return 1
+    cfg["users"].append({"user_id": who["user_id"], "chat_id": who["chat_id"], "name": who["name"]})
+    config.save(cfg)
+    client.reload_broker()
+    bot.call("sendMessage", chat_id=who["chat_id"],
+             text="✅ This account is now connected to llm-notify. You get every notification and question;\n"
+                  "any connected account can answer. /help for commands.")
+    print(f"Added. {len(cfg['users'])} accounts connected.")
+    return 0
+
+
+def cmd_accounts(_args) -> int:
+    cfg = config.load()
+    for u in cfg["users"]:
+        print(f"{u['user_id']}  {u.get('name') or ''}")
+    return 0
+
+
+def cmd_remove_account(args) -> int:
+    cfg = config.load()
+    keep = [u for u in cfg["users"] if u["user_id"] != args.user_id]
+    if len(keep) == len(cfg["users"]):
+        print(f"No connected account with user id {args.user_id}. See: llm-notify accounts")
+        return 1
+    if not keep:
+        print("That is the last account; use llm-notify setup to start over instead.")
+        return 1
+    cfg["users"] = keep
+    config.save(cfg)
+    client.reload_broker()
+    print(f"Removed. {len(keep)} account(s) connected.")
     return 0
 
 
@@ -160,6 +221,16 @@ def main(argv=None) -> int:
     p = sub.add_parser("setup", help="connect your Telegram bot (interactive)")
     p.add_argument("--api-base", default=config.DEFAULT_API_BASE, help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_setup)
+
+    p = sub.add_parser("add-account", help="connect another Telegram account of yours (one-time code)")
+    p.add_argument("--timeout", type=float, default=5, help="minutes the code is valid (default 5)")
+    p.set_defaults(fn=cmd_add_account)
+
+    sub.add_parser("accounts", help="list connected Telegram accounts").set_defaults(fn=cmd_accounts)
+
+    p = sub.add_parser("remove-account", help="disconnect a Telegram account")
+    p.add_argument("user_id", type=int)
+    p.set_defaults(fn=cmd_remove_account)
 
     p = sub.add_parser("test", help="send a test notification")
     p.add_argument("--ask", action="store_true", help="also send a test question and wait for the answer")

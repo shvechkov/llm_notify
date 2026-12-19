@@ -200,10 +200,24 @@ llm-notify setup
 
 This saves `~/.config/llm-notify/config.json` (file mode 600, folder 700):
 ```json
-{ "bot_token": "123456789:AAH...", "chat_id": 111111111, "user_id": 111111111,
-  "api_base": "https://api.telegram.org" }
+{ "bot_token": "123456789:AAH...", "api_base": "https://api.telegram.org",
+  "users": [ { "user_id": 111111111, "chat_id": 111111111, "name": "Your Name" } ] }
 ```
-`user_id` is the only account whose replies are accepted; `chat_id` is where messages go.
+Only that account can use the bot; everyone else is ignored.
+
+### Step 3b (optional): Add your other Telegram accounts
+Have a second phone, a work account, a spare SIM? Connect them all to the same bot:
+```bash
+llm-notify add-account
+```
+It prints a one-time link (`https://t.me/<your_bot>?start=<code>`). Open it **from the other account**
+and press Start, then confirm with `y` in the terminal. The code works once and expires after 5 minutes.
+Messages without it, from accounts that aren't connected, are still ignored.
+
+* Every connected account gets every notification and question.
+* Any of them can answer. The first answer wins, and every copy gets marked "✅ Answered: … (by <name>)".
+* `/sessions`, `/status` and the other commands reply to the account that sent them.
+* `llm-notify accounts` lists the connected accounts; `llm-notify remove-account <user_id>` disconnects one.
 
 ### Step 4: Test
 ```bash
@@ -295,6 +309,8 @@ fi
 | Command | What it does |
 |---|---|
 | `llm-notify setup` | Connect a bot (interactive) |
+| `llm-notify add-account` | Connect another Telegram account of yours (one-time code) |
+| `llm-notify accounts` / `remove-account ID` | List / disconnect connected accounts |
 | `llm-notify test [--ask]` | Send a test notification (and question) |
 | `llm-notify notify MSG [--title T]` | Send a notification |
 | `llm-notify ask Q [--options "A,B"] [--timeout MIN] [--title T]` | Ask and wait (default 30 min, max 240) |
@@ -316,7 +332,7 @@ Any agent that supports MCP (Cursor, Codex, etc.) can use the same server: comma
 | Concern | How it's handled |
 |---|---|
 | Exposing your machine | Outbound HTTPS only (long polling). No listening port, no webhook, no tunnel. Setup removes any webhook. |
-| Strangers messaging your bot | Updates from any user or chat other than the one confirmed in setup are dropped and never answered. |
+| Strangers messaging your bot | Updates from accounts you haven't connected are dropped and never answered. The only exception is the one-time code of an `add-account` you're running in your terminal (random, single use, expires after 5 minutes), and even then you confirm in the terminal before the account is added. Each connected account can answer your agents, so connect only accounts you control, with two-step verification on. |
 | Bot token theft | Stored in a mode 600 file in a 700 folder. The tool refuses to run if others can read it. The token is never logged or included in errors. Leaked → BotFather `/revoke` + `llm-notify setup`. |
 | Other users on the same machine | Broker socket lives in `$XDG_RUNTIME_DIR/llm-notify/` (700), socket mode 600, and the peer's uid is checked. |
 | Sensitive data in Telegram | Bot chats are **not end-to-end encrypted** and are stored by Telegram. The tool descriptions and the CLAUDE.md snippet limit agents to short status lines. `redact.py` strips secret-looking strings (keys, tokens, passwords, JWTs, private keys, URL credentials) and caps length at 1500 characters. It's a safety net, not a guarantee. If you use it for work, check your employer's policy on Telegram. |
@@ -365,7 +381,7 @@ polling the same bot would steal each other's updates.
 
 ## Tests
 ```bash
-cd $REPO && python3 -m unittest discover -s tests -v    # ~25 s, no network, no real bot needed
+cd $REPO && python3 -m unittest discover -s tests -v    # ~30 s, no network, no real bot needed
 ```
 
 ## Uninstall

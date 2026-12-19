@@ -93,7 +93,7 @@ class Pending:
         self.options = options
         self.session = session
         self.text = ""
-        self.message_id = None
+        self.messages = {}  # chat_id -> message_id (one copy per account)
         self.answer = None
         self.asked_at = time.time()
         self.event = threading.Event()
@@ -112,16 +112,17 @@ class Session:
         self.hooks_seen = False
         self.last_reply = None
         self.status_req = None      # time /status was requested and not yet delivered
+        self.status_chat = None     # who asked
 
 
 class Broker:
     def __init__(self, cfg):
         self.bot = Bot(cfg["bot_token"], cfg["api_base"])
-        self.chat_id = cfg["chat_id"]
-        self.user_id = cfg["user_id"]
+        self.users = {u["user_id"]: u for u in cfg["users"]}  # allowed accounts
+        self.pairing = None  # one-time code of a running `llm-notify add-account`
         self.lock = threading.Lock()
         self.pending = {}   # qid -> Pending
-        self.by_msg = {}    # telegram message_id -> qid
+        self.by_msg = {}    # (chat_id, message_id) -> qid
         self.sessions = {}  # n -> Session
         self.next_session = 1
         self.clients = 0
@@ -137,8 +138,62 @@ class Broker:
             log.warning("%s", e)
             return None
 
-    def say(self, text, markup=None):
-        self._safe("sendMessage", chat_id=self.chat_id, text=text, reply_markup=markup)
+    def say(self, chat, text, markup=None):
+        self._safe("sendMessage", chat_id=chat, text=text, reply_markup=markup)
+
+    def _allowed(self, sender, chat):
+        with self.lock:
+            u = self.users.get(sender)
+        return u is not None and u["chat_id"] == chat
+
+    def _name(self, sender):
+        with self.lock:
+            u = self.users.get(sender)
+            many = len(self.users) > 1
+        return (u.get("name") or str(sender)) if (u and many) else None
+
+    def reload(self):
+        cfg = config.load()
+        with self.lock:
+            self.users = {u["user_id"]: u for u in cfg["users"]}
+        log.info("config reloaded: %d account(s)", len(self.users))
+        return {"ok": True, "accounts": len(self.users)}
+
+    def _try_pair(self, msg):
+        """A non-allowed account may only send the one-time code of a running add-account."""
+        text = (msg.get("text") or "").strip().encode()
+        with self.lock:
+            p = self.pairing
+            ok = (p is not None and msg.get("chat", {}).get("type") == "private"
+                  and any(secrets.compare_digest(text, c.encode()) for c in (p["code"], f"/start {p['code']}")))
+            if ok:
+                self.pairing = None
+        if not ok:
+            log.warning("ignored message from user id %s", msg.get("from", {}).get("id"))
+            return
+        who = msg["from"]
+        p["result"] = {"user_id": who["id"], "chat_id": msg["chat"]["id"], "username": who.get("username"),
+                       "name": " ".join(filter(None, [who.get("first_name"), who.get("last_name")]))}
+        p["event"].set()
+
+    def pair(self, conn, req):
+        p = {"code": str(req.get("code") or ""), "event": threading.Event(), "result": None}
+        if len(p["code"]) < 8:
+            return {"ok": False, "error": "pairing code too short"}
+        with self.lock:
+            if self.pairing:
+                return {"ok": False, "error": "another add-account is already waiting"}
+            self.pairing = p
+        deadline = time.monotonic() + min(float(req.get("timeout") or 300), 900)
+        while not p["event"].wait(1):
+            if time.monotonic() >= deadline or _peer_gone(conn):
+                break
+        with self.lock:
+            if self.pairing is p:
+                self.pairing = None
+        if p["result"]:
+            return {"ok": True, **p["result"]}
+        return {"ok": False, "timeout": True}
 
     def startup(self):
         """Drop updates sent while no broker ran (so a stale message can't answer a new
@@ -180,63 +235,64 @@ class Broker:
 
     def _on_button(self, cq):
         sender = cq.get("from", {}).get("id")
-        if sender != self.user_id:
+        chat = (cq.get("message") or {}).get("chat", {}).get("id")
+        if not self._allowed(sender, chat):
             log.warning("ignored button press from user id %s", sender)
             return
         self._safe("answerCallbackQuery", callback_query_id=cq["id"])
         data = cq.get("data") or ""
         if data.startswith("st:"):
-            self.cmd_status(data[3:])
+            self.cmd_status(data[3:], chat)
             return
         qid, _, idx = data.partition(":")
         with self.lock:
             p = self.pending.get(qid)
         if p is None or not idx.isdigit() or int(idx) >= len(p.options):
             return  # button of a question that is already closed
-        self.resolve(p, p.options[int(idx)])
+        self.resolve(p, p.options[int(idx)], self._name(sender))
 
     def _on_message(self, msg):
         sender = msg.get("from", {}).get("id")
         chat = msg.get("chat", {}).get("id")
-        if sender != self.user_id or chat != self.chat_id:
-            log.warning("ignored message from user id %s in chat %s", sender, chat)
+        if not self._allowed(sender, chat):
+            self._try_pair(msg)
             return
         text = msg.get("text")
         if text is None:
-            self.say("Only text answers are supported.")
+            self.say(chat, "Only text answers are supported.")
             return
         if text.startswith("/"):
             word, _, arg = text.strip().partition(" ")
             cmd = word.split("@")[0].lower()
             if cmd == "/sessions":
-                self.cmd_sessions()
+                self.cmd_sessions(chat)
             elif cmd == "/status":
-                self.cmd_status(arg.strip())
+                self.cmd_status(arg.strip(), chat)
             elif cmd == "/pending":
-                self.say(self.pending_summary())
+                self.say(chat, self.pending_summary())
             else:  # /start, /help, unknown: never treated as an answer
-                self.say(HELP)
+                self.say(chat, HELP)
             return
 
         reply_to = msg.get("reply_to_message")
         with self.lock:
             open_count = len(self.pending)
             if reply_to:
-                qid = self.by_msg.get(reply_to.get("message_id"))
+                qid = self.by_msg.get((chat, reply_to.get("message_id")))
                 target = self.pending.get(qid) if qid else None
                 stale = target is None
             else:
                 stale = False
                 target = next(iter(self.pending.values())) if open_count == 1 else None
         if target:
-            self.resolve(target, text)
+            self.resolve(target, text, self._name(sender))
         elif stale:
-            self.say("That message is not an open question (it was answered, timed out, or is a notification).")
+            self.say(chat, "That message is not an open question (it was answered, timed out, or is a notification).")
         elif open_count == 0:
-            self.say("No agent is waiting for an answer right now. /sessions shows what is running.")
+            self.say(chat, "No agent is waiting for an answer right now. /sessions shows what is running.")
         else:
-            self.say(f"{open_count} questions are open. Reply to the one you are answering "
-                     "(swipe left on it) or tap its buttons. /pending lists them.")
+            self.say(chat, f"{open_count} questions are open. Reply to the one you are answering "
+                                 "(swipe left on it) or tap its buttons. /pending lists them.")
 
     def pending_summary(self):
         with self.lock:
@@ -246,20 +302,21 @@ class Broker:
         lines = [f"• {p.label}: {p.question[:80]}" for p in items]
         return f"{len(items)} open question(s):\n" + "\n".join(lines)
 
-    def resolve(self, p, answer):
+    def resolve(self, p, answer, who=None):
         with self.lock:
             if self.pending.pop(p.qid, None) is None:
                 return
-            self.by_msg.pop(p.message_id, None)
+            for key in p.messages.items():
+                self.by_msg.pop(key, None)
             p.answer = answer
         p.event.set()
         shown = answer if len(answer) <= 200 else answer[:200] + "…"
-        self._close_message(p, f"✅ Answered: {shown}")
+        self._close_message(p, f"✅ Answered: {shown}" + (f" (by {who})" if who else ""))
 
     def _close_message(self, p, suffix):
-        # editMessageText without reply_markup also removes the buttons.
-        self._safe("editMessageText", chat_id=self.chat_id, message_id=p.message_id,
-                   text=f"{p.text}\n\n{suffix}")
+        # Every account got a copy; editMessageText without reply_markup also removes the buttons.
+        for chat, mid in p.messages.items():
+            self._safe("editMessageText", chat_id=chat, message_id=mid, text=f"{p.text}\n\n{suffix}")
 
     # ---- sessions (read-only) ------------------------------------------
 
@@ -281,15 +338,15 @@ class Broker:
         state, text = self._state(s)
         return f"{s.n}. {s.label}  {ICONS.get(state, '•')} {text}"
 
-    def cmd_sessions(self):
+    def cmd_sessions(self, chat):
         with self.lock:
             items = sorted(self.sessions.values(), key=lambda s: s.n)
             lines = [self._line(s) for s in items]
         if not items:
-            self.say("No active agent sessions.")
+            self.say(chat, "No active agent sessions.")
             return
         rows = [[{"text": f"Status of {s.n}. {s.label}"[:60], "callback_data": f"st:{s.n}"}] for s in items]
-        self.say(f"{len(items)} active session(s):\n\n" + "\n".join(lines), {"inline_keyboard": rows})
+        self.say(chat, f"{len(items)} active session(s):\n\n" + "\n".join(lines), {"inline_keyboard": rows})
 
     def _find(self, arg):
         """Session by number or label prefix. Caller holds the lock."""
@@ -300,7 +357,7 @@ class Broker:
         matches = [s for s in self.sessions.values() if s.label.lower().startswith(arg.lower())]
         return matches[0] if len(matches) == 1 else None
 
-    def cmd_status(self, arg):
+    def cmd_status(self, arg, chat):
         with self.lock:
             s = self._find(arg)
             if s is None:
@@ -309,6 +366,7 @@ class Broker:
                 state, text = self._state(s)
                 if state == "busy":
                     s.status_req = time.time()
+                    s.status_chat = chat
                     reply = (f"Asked {s.n}. {s.label} for a status update. It will reply here at its next "
                              f"step (I'll tell you if it hasn't within {STATUS_WAIT // 60} min).")
                 else:
@@ -319,13 +377,13 @@ class Broker:
                         reply += "\n\nIt is not working right now, so it can't be asked; this is its last known state."
         if s is None:
             if many or arg:
-                self.say("Which session? Use /status N or tap one:" if many else f"No session matches '{arg}'.")
+                self.say(chat, "Which session? Use /status N or tap one:" if many else f"No session matches '{arg}'.")
                 if many:
-                    self.cmd_sessions()
+                    self.cmd_sessions(chat)
             else:
-                self.say("No active agent sessions.")
+                self.say(chat, "No active agent sessions.")
             return
-        self.say(reply)
+        self.say(chat, reply)
 
     def maintenance_loop(self):
         while True:
@@ -335,9 +393,9 @@ class Broker:
                 for s in self.sessions.values():
                     if s.status_req and time.time() - s.status_req > STATUS_WAIT:
                         s.status_req = None
-                        expired.append(self._line(s))
-            for line in expired:
-                self.say("No status reply yet: the session hasn't reached a point where it can answer "
+                        expired.append((s.status_chat, self._line(s)))
+            for chat, line in expired:
+                self.say(chat, "No status reply yet: the session hasn't reached a point where it can answer "
                          f"(it may be running a long command). Last known state:\n{line}")
 
     def register(self, conn, req):
@@ -424,14 +482,21 @@ class Broker:
         if options:
             markup = {"inline_keyboard": [[{"text": o, "callback_data": f"{p.qid}:{i}"}]
                                           for i, o in enumerate(options)]}
-        try:
-            sent = self.bot.call("sendMessage", chat_id=self.chat_id, text=p.text, reply_markup=markup)
-        except TelegramError as e:
-            return {"ok": False, "error": str(e)}
-        p.message_id = sent["message_id"]
+        with self.lock:
+            chats = [u["chat_id"] for u in self.users.values()]
+        error = None
+        for chat in chats:
+            try:
+                sent = self.bot.call("sendMessage", chat_id=chat, text=p.text, reply_markup=markup)
+                p.messages[chat] = sent["message_id"]
+            except TelegramError as e:
+                error = e
+        if not p.messages:
+            return {"ok": False, "error": str(error)}
         with self.lock:
             self.pending[p.qid] = p
-            self.by_msg[p.message_id] = p.qid
+            for key in p.messages.items():
+                self.by_msg[key] = p.qid
 
         deadline = time.monotonic() + timeout
         outcome = "timeout"
@@ -444,7 +509,8 @@ class Broker:
         with self.lock:
             still_open = self.pending.pop(p.qid, None) is not None
             if still_open:
-                self.by_msg.pop(p.message_id, None)
+                for key in p.messages.items():
+                    self.by_msg.pop(key, None)
         if not still_open:  # answered (possibly in a race with the deadline)
             return {"ok": True, "answer": p.answer}
         if outcome == "timeout":
@@ -476,6 +542,10 @@ class Broker:
                 self.register(conn, req)   # replies itself, returns when the session ends
             elif op == "status":
                 resp = self.status()
+            elif op == "pair":
+                resp = self.pair(conn, req)
+            elif op == "reload":
+                resp = self.reload()
             else:
                 resp = {"ok": False, "error": f"unknown op {op!r}"}
         except Exception as e:
