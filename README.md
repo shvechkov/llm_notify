@@ -6,7 +6,8 @@ Let Claude Code, or any other agent or script, **send you a Telegram message whe
 * Python 3.10+ standard library only. No pip install, no venv, no server to host.
 * Your machine is not exposed: it only makes **outbound** HTTPS calls to Telegram. No open port,
   webhook or tunnel.
-* Only you can answer. Messages from any other Telegram account are ignored.
+* Only you can answer, from any of your connected Telegram accounts. Messages from anyone else are ignored.
+* Check on your agents from Telegram: `/sessions` shows what each one is doing, and `/status` gets a summary (read-only).
 
 ```text
 You: "Refactor the parser and run the tests. Notify me on Telegram when done, ask me there if you're blocked."
@@ -34,12 +35,12 @@ they can **read in one sitting, trust, and forget about**.
 
 * **Zero dependencies.** It uses only the Python standard library: no `pip install`, no `npm`, no Docker,
   no SDK, nothing that pulls in transitive packages. In the age of supply-chain attacks, the code you
-  can audit is the code in this repo (about 900 lines with comments).
+  can audit is the code in this repo (about 1,500 lines with comments).
 * **Nothing to host, nothing exposed.** No server, no webhook, no tunnel, no open port. Every
   connection goes outbound to `api.telegram.org`. Your laptop can sit behind NAT, a VPN or a corporate
   firewall.
 * **Secure by default.**
-  * Only your Telegram account can answer; everyone else is silently ignored.
+  * Only your connected Telegram accounts can answer; everyone else is silently ignored.
   * The token lives in a `0600` file and is never logged.
   * Outgoing text passes through a secret filter.
   * The broker socket is per-user and checks who connects.
@@ -49,6 +50,8 @@ they can **read in one sitting, trust, and forget about**.
   keeps working instead of stopping and waiting for you to come back to the terminal.
 * **Check on your sessions from your phone.** `/sessions` lists every open agent session and what it's
   doing right now, and `/status` gets a summary written by the agent itself. Both are strictly read-only.
+* **All your phones.** Connect several Telegram accounts of yours (`add-account`, with a one-time code).
+  All of them get every message, and whichever you have at hand can answer.
 * **Many agents, one bot.** A small on-demand broker sends each reply to the agent that asked, so
   several sessions can wait on you at the same time. It starts by itself and exits when idle.
 * **Not tied to one tool.** It's an MCP server for Claude Code, Cursor, Codex and other MCP clients,
@@ -105,6 +108,10 @@ Then, in any task: *"... notify me on Telegram when done, ask me there if you're
   allows only **one** poller per bot, and an update read by one poller is gone for the others. It
   does the polling, sends each reply to the agent that asked, and answers `/sessions` and `/status`.
   You never start it yourself.
+* **Hooks** (optional, installed by `llm-notify claude-setup`): Claude Code runs `llm-notify hook` on
+  session events, which tells the broker over the local socket what each session is doing.
+* **Accounts:** one or more Telegram accounts of yours. Every account gets every message, and any of
+  them can answer.
 
 ### Answering in Telegram
 | You do | Result |
@@ -337,7 +344,7 @@ Any agent that supports MCP (Cursor, Codex, etc.) can use the same server: comma
 | Other users on the same machine | Broker socket lives in `$XDG_RUNTIME_DIR/llm-notify/` (700), socket mode 600, and the peer's uid is checked. |
 | Sensitive data in Telegram | Bot chats are **not end-to-end encrypted** and are stored by Telegram. The tool descriptions and the CLAUDE.md snippet limit agents to short status lines. `redact.py` strips secret-looking strings (keys, tokens, passwords, JWTs, private keys, URL credentials) and caps length at 1500 characters. It's a safety net, not a guarantee. If you use it for work, check your employer's policy on Telegram. |
 | Someone hijacks your Telegram account and steers an agent | A reply only answers the question that was asked. Agents are told not to act on unrelated or destructive instructions from a reply. Claude Code's permission system stays in charge, and nothing approves tool use from Telegram. **Turn on Telegram two-step verification.** |
-| `/sessions` and `/status` | Read-only. Hooks report only coarse activity (tool name and a short target). `/status` sends an agent one fixed built-in sentence and never anything you typed. An idle agent can't be woken. Only your account can use the commands. |
+| `/sessions` and `/status` | Read-only. Hooks report only coarse activity (tool name and a short target). `/status` sends an agent one fixed built-in sentence and never anything you typed. An idle agent can't be woken. Only your connected accounts can use the commands. |
 | Stale messages answering new questions | The broker discards old messages on start. Replies to closed questions are rejected, and every button carries a random per-question id. |
 
 ---
@@ -392,6 +399,12 @@ rm -r ~/.config/llm-notify
 ```
 Then remove the allow rules and the `llm-notify hook` entries from `~/.claude/settings.json` and the section from `~/.claude/CLAUDE.md`,
 and delete the bot in @BotFather (`/deletebot`).
+
+## Changelog
+
+* **0.3.0**: several Telegram accounts of the same person (`add-account`, `accounts`, `remove-account`).
+* **0.2.0**: read-only `/sessions` and `/status` from Telegram, Claude Code hooks, `claude-setup`.
+* **0.1.0**: `notify` and `ask` (MCP server + CLI), broker, secret filter, setup.
 
 ## License
 
